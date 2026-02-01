@@ -1,0 +1,267 @@
+// Portfolio Copilot Database Schema
+// ML + Algo Trading + Dynamic Risk
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// CORE DATA TABLES
+// ============================================
+
+/// OHLCV candle data with validation metadata
+model Candle {
+  id               String   @id @default(cuid())
+  symbol           String   // e.g., "BTC", "ETH"
+  timeframe        String   // e.g., "1h", "4h", "1d"
+  timestamp        DateTime // candle open time
+  open             Float
+  high             Float
+  low              Float
+  close            Float
+  volume           Float
+  
+  // Data integrity fields
+  isValid          Boolean  @default(true)
+  isSynthetic      Boolean  @default(false) // true if forward-filled
+  validationErrors String?  // JSON array of error messages
+  
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@unique([symbol, timeframe, timestamp])
+  @@index([symbol, timeframe])
+  @@index([timestamp])
+}
+
+/// Computed features for ML training
+model FeatureRow {
+  id        String   @id @default(cuid())
+  symbol    String
+  timeframe String
+  timestamp DateTime
+  
+  // Features stored as JSON for flexibility
+  // Contains: ret_1, ret_5, ret_20, vol_20, rsi_14, ma_10, ma_50, atr_14, volume_z
+  features  String   // JSON object
+  
+  createdAt DateTime @default(now())
+
+  @@unique([symbol, timeframe, timestamp])
+  @@index([symbol, timeframe])
+}
+
+// ============================================
+// ML / TRADING TABLES
+// ============================================
+
+/// A trained model run with metadata
+model ModelRun {
+  id          String   @id @default(cuid())
+  symbol      String
+  timeframe   String
+  modelType   String   // "logistic", "ridge", "xgboost", etc.
+  
+  // Configuration and results
+  params      String   // JSON: hyperparameters, feature selection
+  metrics     String?  // JSON: accuracy, precision, recall, sharpe, etc.
+  
+  // Model artifact (serialized weights/coefficients)
+  artifact    String?  // JSON or base64 encoded model
+  
+  trainedAt   DateTime @default(now())
+  
+  predictions Prediction[]
+  backtests   BacktestRun[]
+
+  @@index([symbol, timeframe])
+}
+
+/// Individual predictions from a model
+model Prediction {
+  id         String   @id @default(cuid())
+  modelRunId String
+  modelRun   ModelRun @relation(fields: [modelRunId], references: [id], onDelete: Cascade)
+  
+  timestamp  DateTime // prediction for this candle
+  yHat       Float    // predicted value (0/1 for direction, or continuous)
+  confidence Float?   // prediction confidence/probability
+  
+  // Actual outcome for evaluation
+  yActual    Float?
+  
+  createdAt  DateTime @default(now())
+
+  @@index([modelRunId])
+  @@index([timestamp])
+}
+
+/// Backtest execution results
+model BacktestRun {
+  id         String   @id @default(cuid())
+  modelRunId String?
+  modelRun   ModelRun? @relation(fields: [modelRunId], references: [id], onDelete: SetNull)
+  
+  // Backtest configuration
+  strategy   String   // "ml_model", "ma_crossover", "rsi_mean_reversion"
+  config     String   // JSON: strategy params, fee rate, slippage
+  
+  // Time range
+  startDate  DateTime
+  endDate    DateTime
+  
+  // Results
+  metrics    String   // JSON: sharpe, max_dd, total_return, win_rate, etc.
+  equityCurve String? // JSON array of equity values
+  
+  createdAt  DateTime @default(now())
+  
+  trades     TradeLog[]
+
+  @@index([modelRunId])
+}
+
+/// Individual trade records from backtests or paper trading
+model TradeLog {
+  id           String      @id @default(cuid())
+  backtestId   String?
+  backtest     BacktestRun? @relation(fields: [backtestId], references: [id], onDelete: Cascade)
+  
+  timestamp    DateTime
+  side         String      // "buy" or "sell"
+  quantity     Float
+  price        Float
+  fee          Float       @default(0)
+  slippage     Float       @default(0)
+  
+  // Context
+  reason       String?     // "signal_long", "stop_loss", "take_profit", etc.
+  signalValue  Float?      // model prediction that triggered trade
+  
+  // Running totals at time of trade
+  equity       Float?
+  position     Float?      // current position after trade
+  
+  createdAt    DateTime    @default(now())
+
+  @@index([backtestId])
+  @@index([timestamp])
+}
+
+// ============================================
+// PIPELINE ORCHESTRATION
+// ============================================
+
+/// Pipeline execution state machine
+model PipelineRun {
+  id          String   @id @default(cuid())
+  symbol      String
+  timeframe   String
+  
+  // Status: "pending" | "running" | "completed" | "failed"
+  status      String   @default("pending")
+  
+  // Step: "fetch_candles" | "validate_candles" | "build_features" | "train_model" | "backtest" | "publish"
+  currentStep String   @default("fetch_candles")
+  
+  // Timing
+  startedAt   DateTime?
+  finishedAt  DateTime?
+  
+  // Error tracking
+  error       String?
+  
+  // Configuration for this run
+  config      String?         // JSON: date range, model params, etc.
+  
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  @@index([symbol, timeframe])
+  @@index([status])
+}
+
+// ============================================
+// DATA HEALTH TRACKING
+// ============================================
+
+/// Periodic snapshots of data quality metrics
+model DataHealthSnapshot {
+  id           String   @id @default(cuid())
+  symbol       String
+  timeframe    String
+  
+  // Coverage metrics
+  coveragePct  Float    // % of expected candles present
+  gapCount     Int      // number of gaps detected
+  invalidCount Int      @default(0) // candles marked invalid
+  syntheticCount Int    @default(0) // forward-filled candles
+  
+  // Time range analyzed
+  periodStart  DateTime
+  periodEnd    DateTime
+  
+  // Last error details
+  lastError    String?  // most recent validation error message
+  lastErrorAt  DateTime?
+  
+  createdAt    DateTime @default(now())
+
+  @@index([symbol, timeframe])
+  @@index([createdAt])
+}
+
+// ============================================
+// RISK MODULE TABLES
+// ============================================
+
+/// Regime detection results
+model RegimeState {
+  id        String   @id @default(cuid())
+  symbol    String
+  timeframe String
+  timestamp DateTime
+  
+  regime    String   // "risk_on", "risk_off", "chop"
+  confidence Float?
+  
+  // Features used for classification
+  features  String?  // JSON: vol, returns, etc. that led to classification
+  
+  createdAt DateTime @default(now())
+
+  @@unique([symbol, timeframe, timestamp])
+  @@index([symbol, timeframe])
+}
+
+/// Volatility forecasts
+model VolatilityForecast {
+  id        String   @id @default(cuid())
+  symbol    String
+  timeframe String
+  timestamp DateTime // forecast made at this time
+  
+  // Forecast values
+  forecastVol    Float   // predicted volatility
+  forecastHorizon Int    // bars ahead (e.g., 20)
+  
+  // Confidence bands
+  lowerBand  Float?
+  upperBand  Float?
+  
+  // Method used
+  method     String   // "ewma", "ml", etc.
+  
+  // Actual outcome for evaluation
+  realizedVol Float?
+  
+  createdAt  DateTime @default(now())
+
+  @@index([symbol, timeframe])
+  @@index([timestamp])
+}
